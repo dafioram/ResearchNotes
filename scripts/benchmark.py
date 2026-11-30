@@ -199,12 +199,17 @@ def main() -> None:
         print(f"{'Startup (create_app)':44s} {startup_ms:10.1f}")
         for name, method, url, kwargs in pages:
             call = getattr(client, method)
-            response = call(url, **kwargs)  # warm-up
+            def request_page():
+                if method == "post" and url.endswith("/edit"):
+                    with app.app_context():
+                        kwargs["data"]["revision"] = db.get_note(recent)["revision"]
+                return call(url, **kwargs)
+            response = request_page()  # warm-up
             assert response.status_code in (200, 302), (name, response.status_code)
             times = []
             for _ in range(args.runs):
                 started = time.perf_counter()
-                call(url, **kwargs)
+                request_page()
                 times.append((time.perf_counter() - started) * 1000)
             print(f"{name:44s} {statistics.median(times):10.1f}")
 

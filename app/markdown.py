@@ -63,6 +63,8 @@ from dataclasses import dataclass, field
 
 from markupsafe import Markup, escape
 
+from .identifiers import parse_id
+
 # ---------------------------------------------------------------------------
 # Extraction (used both for metadata syncing at save time, and for rendering)
 # ---------------------------------------------------------------------------
@@ -155,7 +157,8 @@ def extract_note_refs(body: str) -> set[int]:
     ignoring anything inside code blocks/spans."""
     stash = _Stash()
     stripped = _strip_code(body, stash)
-    return {int(m.group(1)) for m in NOTE_REF_RE.finditer(stripped)}
+    return {number for m in NOTE_REF_RE.finditer(stripped)
+            if (number := parse_id(m.group(1))) is not None}
 
 
 def extract_file_refs(body: str) -> set[str]:
@@ -240,7 +243,7 @@ def _autolink(m: re.Match, stash: _Stash) -> str:
 REF_TITLE_MAX = 80
 
 
-def _ref_html(note_id: int, existing) -> str:
+def _ref_html(note_id: int | str, existing) -> str:
     """A [[ref]]: a link if the note exists (in `existing`), shown by its
     title when `existing` maps ids to titles; else a ghost."""
     if note_id not in existing:
@@ -268,7 +271,8 @@ def refs_as_titles(text: str, titles: dict) -> Markup:
     parts, pos = [], 0
     for m in NOTE_REF_RE.finditer(text):
         parts.append(escape(text[pos:m.start()]))
-        note_id, title = int(m.group(1)), titles.get(int(m.group(1)))
+        note_id = parse_id(m.group(1))
+        title = titles.get(note_id) if note_id is not None else None
         parts.append(
             Markup('<span class="ref-title" title="No. {0}: {1}">{2}<span class="ref-no">{0}</span></span>')
             .format(note_id, title, _shown_title(title))
@@ -348,7 +352,13 @@ def _render_inline(text: str, stash: _Stash, existing_ids) -> str:
     text = LINK_RE.sub(_link, text)
     text = AUTOLINK_RE.sub(lambda m: _autolink(m, stash), text)
 
-    text = NOTE_REF_RE.sub(lambda m: stash.store("REF", _ref_html(int(m.group(1)), existing_ids)), text)
+    def _note_ref(m):
+        number = parse_id(m.group(1))
+        # Out-of-range references remain visible ghosts, never database
+        # ids. In particular, malformed input must not block saving text.
+        return stash.store("REF", _ref_html(number if number is not None else m.group(1), existing_ids))
+
+    text = NOTE_REF_RE.sub(_note_ref, text)
 
     # Labels are set aside before bold/italic too, so emphasis can't reach
     # into one ("#snake_case_" would otherwise lose "_case_" to italics),
@@ -798,7 +808,7 @@ def ref_contexts(body: str, target_id: int, width: int = 240) -> list[dict]:
     for unit_index, unit in enumerate(_context_units(stripped)):
         first_line_end = unit.find("\n") if unit_index == 0 else -1
         for m in NOTE_REF_RE.finditer(unit):
-            if int(m.group(1)) != target_id:
+            if parse_id(m.group(1)) != target_id:
                 continue
             if unit_index == 0 and (first_line_end == -1 or m.start() < first_line_end):
                 continue  # it's in the title line

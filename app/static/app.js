@@ -30,6 +30,8 @@
     savedBody: textarea.value,
     savedDate: dateInput.value,
     saving: null,       // the in-flight save, so repeat presses don't double-save
+    finishing: false,  // Done/Cancel owns the editor until its final save finishes
+    conflict: false,   // the conflict message; don't retry a stale revision automatically
     leaving: false,     // set when we navigate away on purpose
     // The text when this stretch of editing began, for Cancel to go back to.
     openedBody: textarea.value,
@@ -70,10 +72,7 @@
       if (!radio.checked) return;
       if (radio.value === "edit") { setMode("edit"); return; }
       // Flipping to View saves first (same as Done); stay in Edit if it fails.
-      save().then(
-        function () { setMode("view"); },
-        function () { setMode("edit"); }
-      );
+      finishEdit(false);
     });
   });
 
@@ -95,6 +94,7 @@
   var lastSavedMessage = "";
   function refreshStatus() {
     if (state.saving) return;
+    if (state.conflict) { showStatus(state.conflict, "error"); return; }
     if (isDirty()) showStatus("Unsaved changes", "dirty");
     else showStatus(lastSavedMessage, null);
   }
@@ -110,8 +110,9 @@
   dateInput.addEventListener("change", edited);
 
   window.addEventListener("beforeunload", function (e) {
+    if (state.leaving) return;
     writeDraft();
-    if (state.leaving || !isDirty()) return;
+    if (!isDirty() && !state.saving && !state.finishing) return;
     e.preventDefault();
     e.returnValue = ""; // older browsers need this to show the prompt
   });
@@ -121,7 +122,9 @@
   // ------------------------------------------------------------------
 
   function save() {
-    if (state.saving) return state.saving;
+    // A completed older request says nothing about text typed while it
+    // was pending. Drain that request, then save the current editor too.
+    if (state.saving) return state.saving.then(function () { return save(); });
     if (!form.reportValidity()) return Promise.reject(new Error("invalid"));
     if (state.noteId && !isDirty()) return Promise.resolve(null);
 
@@ -143,7 +146,13 @@
         });
       })
       .then(function (data) {
+        if (data.conflict) {
+          state.conflict = data.message;
+          writeDraft();
+        }
         if (!data.ok) throw new Error(data.message || "The note wasn’t saved.");
+        document.getElementById("revision").value = data.revision;
+        state.conflict = false;
         state.savedBody = sentBody;
         state.savedDate = sentDate;
         if (!state.noteId) {
@@ -235,10 +244,41 @@
   var doneBtn = document.getElementById("done-btn");
   if (doneBtn) {
     doneBtn.addEventListener("click", function () {
-      save().then(function () {
-        if (state.startedNew) leaveTo(state.feedUrl);  // lands on the new note
-        else setMode("view");
-      }, function () {});
+      finishEdit(false);
+    });
+  }
+
+  function lockEditor(locked) {
+    textarea.readOnly = locked;
+    dateInput.readOnly = locked;
+    document.querySelectorAll('.sidebar-actions button, .mode-switch input').forEach(function (el) {
+      el.disabled = locked;
+    });
+  }
+
+  function finishEdit(undo) {
+    if (state.finishing) return;
+    state.finishing = true;
+    clearTimeout(autosaveTimer);
+    lockEditor(true);
+    // Cancel must wait before replacing the text: otherwise an older
+    // request can save the very changes Cancel is meant to undo.
+    (state.saving || Promise.resolve()).then(function () {
+      if (undo) {
+        textarea.value = state.openedBody;
+        dateInput.value = state.openedDate;
+      }
+      return save();
+    }).then(function () {
+      if (undo) dropDraft(state.noteId);
+      if (state.startedNew) leaveTo(state.feedUrl);
+      else setMode("view");
+    }, function () {
+      setMode("edit");
+      writeDraft();
+    }).finally(function () {
+      state.finishing = false;
+      lockEditor(false);
     });
   }
 
@@ -248,23 +288,16 @@
   var cancelBtn = document.getElementById("cancel-btn");
   if (cancelBtn) {
     cancelBtn.addEventListener("click", function () {
+      if (state.finishing) return;
       var changed = textarea.value !== state.openedBody || dateInput.value !== state.openedDate;
-      if (!state.noteId) {                               // never saved: nothing to keep
+      if (!state.noteId && !state.saving) {               // never saved: nothing to keep
         if (changed && !window.confirm("Discard this note?")) return;
         dropDraft(null);
         leaveTo("/");
         return;
       }
       if (changed && !window.confirm("Undo your changes since you started editing?")) return;
-      clearTimeout(autosaveTimer);
-      textarea.value = state.openedBody;
-      dateInput.value = state.openedDate;
-      refreshStatus();
-      (isDirty() ? save() : Promise.resolve()).then(function () {
-        dropDraft(state.noteId);
-        if (state.startedNew) leaveTo(state.feedUrl);
-        else setMode("view");
-      }, function () {});
+      finishEdit(true);
     });
   }
 
@@ -280,11 +313,11 @@
 
   function scheduleAutosave() {
     clearTimeout(autosaveTimer);
-    if (!state.noteId) return;
+    if (!state.noteId || state.finishing || state.conflict) return;
     autosaveTimer = setTimeout(function () {
       // checkValidity, not reportValidity: no "please fill in" bubble
       // popping up by itself; a cleared date waits for a manual save.
-      if (mode() !== "edit" || !isDirty() || !form.checkValidity()) return;
+      if (mode() !== "edit" || state.conflict || !isDirty() || !form.checkValidity()) return;
       save().catch(function () {});
     }, AUTOSAVE_DELAY);
   }
@@ -299,13 +332,28 @@
   var DRAFT_PREFIX = "rn-draft:";
   var DRAFT_MAX_AGE = 30 * 24 * 3600 * 1000;
   var draftTimer = null;
-  var draftOffered = false;   // while one is offered, don't overwrite it
+  // Each page owns a separate draft, even duplicated tabs and several
+  // unsaved new notes. Never reuse a sessionStorage id copied by a tab.
+  var draftOwner = window.crypto && window.crypto.randomUUID
+    ? window.crypto.randomUUID() : Date.now() + "-" + Math.random().toString(36).slice(2);
 
-  function draftKey(id) { return DRAFT_PREFIX + (id || "new"); }
+  function draftGroup(id) { return DRAFT_PREFIX + (id || "new"); }
+  function draftKey(id) { return draftGroup(id) + ":" + draftOwner; }
 
-  function readDraft(id) {
-    try { return JSON.parse(window.localStorage.getItem(draftKey(id)) || "null"); }
-    catch (e) { return null; }
+  function draftEntries(id) {
+    var entries = [];
+    try {
+      var storage = window.localStorage, group = draftGroup(id);
+      for (var i = 0; i < storage.length; i++) {
+        var key = storage.key(i);
+        // The bare group key is a draft from an older app version.
+        if (key !== group && key.indexOf(group + ":") !== 0) continue;
+        var raw = storage.getItem(key), d;
+        try { d = JSON.parse(raw); } catch (e) { continue; }
+        if (d && typeof d.body === "string") entries.push({ key: key, raw: raw, draft: d });
+      }
+    } catch (e) { /* storage off */ }
+    return entries.sort(function (a, b) { return b.draft.at - a.draft.at; });
   }
 
   function dropDraft(id) {
@@ -314,16 +362,17 @@
 
   function writeDraft() {
     clearTimeout(draftTimer);
-    if (draftOffered) return;
-    if (!isDirty()) { dropDraft(state.noteId); return; }
+    if (state.leaving) return false;
+    if (!isDirty()) { dropDraft(state.noteId); return true; }
     try {
       window.localStorage.setItem(draftKey(state.noteId), JSON.stringify({
         body: textarea.value,
         sort_date: dateInput.value,
-        base: state.savedBody,     // what was saved when it was written
+        base: state.savedBody,
         at: Date.now(),
       }));
-    } catch (e) { /* storage off or full: nothing more to do */ }
+      return true;
+    } catch (e) { return false; } // leave other recovery copies intact
   }
 
   function scheduleDraft() {
@@ -335,58 +384,66 @@
     try {
       var storage = window.localStorage, old = [];
       for (var i = 0; i < storage.length; i++) {
-        var key = storage.key(i);
+        var key = storage.key(i), d;
         if (key.indexOf(DRAFT_PREFIX) !== 0) continue;
-        var d = JSON.parse(storage.getItem(key) || "null");
-        if (!d || Date.now() - d.at > DRAFT_MAX_AGE) old.push(key);
+        try { d = JSON.parse(storage.getItem(key) || "null"); } catch (e) { continue; }
+        if (d && typeof d.at === "number" && Date.now() - d.at > DRAFT_MAX_AGE) old.push(key);
       }
       old.forEach(function (key) { storage.removeItem(key); });
     } catch (e) { /* storage off */ }
   }
 
-  function offerDraft() {
-    var d = readDraft(state.noteId);
-    if (!d || typeof d.body !== "string") return;
-    if (d.body === textarea.value && d.sort_date === dateInput.value) {
-      dropDraft(state.noteId);   // it was saved after all
-      return;
-    }
-    draftOffered = true;
-    var when = new Date(d.at).toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
-    var banner = document.createElement("div");
-    banner.className = "draft-banner";
-    banner.setAttribute("role", "status");
-    var text = document.createElement("p");
-    text.textContent = (state.noteId
-        ? "Unsaved changes to this note from " + when + " were kept in this browser."
-        : "A new note you hadn’t saved, from " + when + ", was kept in this browser.") +
-      (state.noteId && d.base !== state.savedBody
-        ? " The note has been saved since; restoring replaces that text." : "");
-    var restore = document.createElement("button");
-    restore.type = "button";
-    restore.className = "btn";
-    restore.textContent = "Restore";
-    var discard = document.createElement("button");
-    discard.type = "button";
-    discard.className = "btn-quiet";
-    discard.textContent = "Discard";
-    banner.appendChild(text);
-    banner.appendChild(restore);
-    banner.appendChild(discard);
-    pageEl.parentNode.insertBefore(banner, pageEl);
+  function removeOfferedDraft(entry) {
+    try {
+      // An active tab may have updated its draft since this banner opened.
+      if (window.localStorage.getItem(entry.key) === entry.raw) window.localStorage.removeItem(entry.key);
+    } catch (e) { /* storage off */ }
+  }
 
-    restore.addEventListener("click", function () {
-      draftOffered = false;
-      banner.remove();
-      if (mode() !== "edit") setMode("edit");
-      textarea.value = d.body;
-      dateInput.value = d.sort_date || dateInput.value;
-      edited();
-    });
-    discard.addEventListener("click", function () {
-      draftOffered = false;
-      banner.remove();
-      writeDraft();   // keeps anything typed meanwhile, else drops the old draft
+  function offerDraft() {
+    draftEntries(state.noteId).forEach(function (entry) {
+      var d = entry.draft;
+      if (d.body === textarea.value && d.sort_date === dateInput.value) return;
+      var when = new Date(d.at).toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
+      var banner = document.createElement("div");
+      banner.className = "draft-banner";
+      banner.setAttribute("role", "status");
+      var text = document.createElement("p");
+      text.textContent = (state.noteId
+          ? "Unsaved changes to this note from " + when + " were kept in this browser."
+          : "A new note you hadn’t saved, from " + when + ", was kept in this browser.") +
+        (state.noteId && d.base !== state.savedBody
+          ? " The note has been saved since; restoring replaces that text." : "") +
+        " “" + d.body.slice(0, 100) + (d.body.length > 100 ? "…" : "") + "”";
+      var restore = document.createElement("button");
+      restore.type = "button";
+      restore.className = "btn";
+      restore.textContent = "Restore";
+      var discard = document.createElement("button");
+      discard.type = "button";
+      discard.className = "btn-quiet";
+      discard.textContent = "Discard";
+      banner.appendChild(text);
+      banner.appendChild(restore);
+      banner.appendChild(discard);
+      pageEl.parentNode.insertBefore(banner, pageEl);
+
+      restore.addEventListener("click", function () {
+        if (state.finishing) return;
+        if (isDirty() && !window.confirm("Replace the text currently in this editor with this draft?")) return;
+        if (mode() !== "edit") setMode("edit");
+        textarea.value = d.body;
+        dateInput.value = d.sort_date || dateInput.value;
+        // Establish our own recovery copy before removing the offered one.
+        if (writeDraft()) removeOfferedDraft(entry);
+        banner.remove();
+        edited();
+      });
+      discard.addEventListener("click", function () {
+        removeOfferedDraft(entry);
+        banner.remove();
+        writeDraft();
+      });
     });
   }
 

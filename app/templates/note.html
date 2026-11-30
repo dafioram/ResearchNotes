@@ -66,6 +66,8 @@
   <div class="edit-only">
     <form id="note-form" method="post"
           action="{% if is_new %}{{ url_for('notes.create_note') }}{% else %}{{ url_for('notes.update_note', note_id=note['id']) }}{% endif %}"></form>
+    <input type="hidden" id="revision" name="revision" form="note-form"
+           value="{{ '' if is_new else revision }}">
 
     <div class="field">
       <label for="body">Body &mdash; raw markdown subset. Type <code>#</code> for a label and <code>[[</code> to link another note (suggestions appear as you type), or <code>[[later]]</code> to fill a link in later.</label>

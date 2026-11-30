@@ -56,7 +56,7 @@ def test_edit_note_updates_body_and_date(client, app):
         note_id = dbmod.create_note("original", "2026-01-01")
 
     resp = client.post(
-        f"/notes/{note_id}/edit", data={"body": "updated body", "sort_date": "2026-02-02"}
+        f"/notes/{note_id}/edit", data={"body": "updated body", "sort_date": "2026-02-02", "revision": "0"}
     )
     assert resp.status_code == 302
 
@@ -124,7 +124,7 @@ def test_editing_note_removes_stale_labels(client, app):
     with app.app_context():
         note_id = dbmod.create_note("#keepme #dropme", "2026-01-01")
 
-    client.post(f"/notes/{note_id}/edit", data={"body": "#keepme only now", "sort_date": "2026-01-01"})
+    client.post(f"/notes/{note_id}/edit", data={"body": "#keepme only now", "sort_date": "2026-01-01", "revision": "0"})
 
     resp = client.get("/")
     assert b"#keepme" in resp.data
@@ -980,9 +980,9 @@ def test_edit_form_fields_are_tied_to_note_form(client, app):
         note_id = dbmod.create_note("# Hi", "2026-01-01")
     body = client.get(f"/notes/{note_id}/edit").data.decode()
     assert f'action="/notes/{note_id}/edit"></form>' in body
-    assert body.count('form="note-form"') == 3  # date, body, Save button
+    assert body.count('form="note-form"') == 4  # date, body, revision, Save button
     new = client.get("/notes/new").data.decode()
-    assert 'action="/notes/new"></form>' in new and new.count('form="note-form"') == 3
+    assert 'action="/notes/new"></form>' in new and new.count('form="note-form"') == 4
 
 
 def test_edit_page_shows_save_shortcut_hint(client):

@@ -11,6 +11,7 @@ CREATE TABLE IF NOT EXISTS notes (
     sort_date   TEXT NOT NULL,          -- YYYY-MM-DD, user-set
     created_at  TEXT NOT NULL,          -- ISO datetime, set once
     updated_at  TEXT NOT NULL,          -- ISO datetime, bumped on every save
+    revision    INTEGER NOT NULL DEFAULT 0, -- compare-and-swap token for browser saves
     deleted_at  TEXT                    -- ISO datetime, NULL unless soft-deleted
 );
 

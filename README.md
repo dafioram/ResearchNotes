@@ -64,6 +64,17 @@ in [spec.md](spec.md).
   lose it: opening the note (or New note) again offers to restore it.
   **Cancel** undoes everything since you opened Edit, even if autosave
   had already saved some of it.
+- **Edit conflicts**: if another tab has saved the same note, a stale
+  save is refused and its text stays in the editor and its browser draft.
+  Copy the changes, reload, and merge them with the saved note. Existing
+  databases get a revision column automatically; no reindex is needed.
+- **Independent drafts**: each open page keeps its own recovery copy, so
+  several tabs or unsaved new notes cannot overwrite or clear one
+  another's drafts. Reopening offers each draft separately, with a text
+  preview. Drafts kept by older app versions are still recoverable.
+- Numbers outside SQLite's note-id range remain searchable text.
+  Out-of-range `[[references]]` stay visible as ghosts and never prevent
+  saving a note.
 - **New notes**: the first save creates the note and keeps you writing
   (attachments available right away); **Done** returns to the feed on the
   page where the new note sits, scrolled to it with a brief highlight.

@@ -30,6 +30,8 @@ import re
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 
+from .identifiers import parse_id
+
 _TOKEN_RE = re.compile(r'(-?)"([^"]*)"?|(\S+)')
 _LABEL_RE = re.compile(r"#([^\W\d_](?:[\w.-]*[^\W_])?)")  # the label rule, spec §6.1
 # A namespace of labels (spec §6.4): "#physics-*" is #physics and every
@@ -130,7 +132,10 @@ def parse(raw: str) -> Query:
     q = Query()
     raw = _CONTROL_RE.sub("", raw or "").strip()
     if raw.isdigit():
-        q.number = raw
+        number = parse_id(raw)
+        # Long numbers and characters such as ² are still searchable
+        # text; they just cannot be an internal note number.
+        q.number = str(number) if number is not None else None
         q.words.append(_phrase(raw))
         return q
     for m in _TOKEN_RE.finditer(raw):

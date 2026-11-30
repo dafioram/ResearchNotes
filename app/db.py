@@ -12,6 +12,7 @@ from flask.cli import with_appcontext
 
 from . import activity
 from . import markdown as md
+from .identifiers import valid_id
 
 
 # ---------------------------------------------------------------------------
@@ -48,6 +49,11 @@ def init_db(app):
     schema_path = Path(app.root_path).parent / "schema.sql"
     with open(schema_path, "r") as f:
         conn.executescript(f.read())
+    # An additive migration for databases created before edit conflicts
+    # were checked. No note text or derived index needs rebuilding.
+    conn.execute("BEGIN IMMEDIATE")
+    if "revision" not in {r[1] for r in conn.execute("PRAGMA table_info(notes)")}:
+        conn.execute("ALTER TABLE notes ADD COLUMN revision INTEGER NOT NULL DEFAULT 0")
     conn.commit()
     conn.close()
 
@@ -125,26 +131,38 @@ def create_note(body: str, sort_date: str) -> int:
     return note_id
 
 
-def update_note(note_id: int, body: str, sort_date: str, restored_from: str | None = None) -> None:
+def update_note(note_id: int, body: str, sort_date: str, restored_from: str | None = None,
+                *, expected_revision: int | None = None):
     """Save a note's text and date. `restored_from` (the saved-at time of
     a version being restored) makes the save its own editing session, so
     the text it replaces becomes a version too (spec §11.5)."""
     body = _lines(body)
     db = get_db()
-    before = db.execute("SELECT body, sort_date FROM notes WHERE id = ?", (note_id,)).fetchone()
-    ts = now_iso()
-    db.execute(
-        "UPDATE notes SET body = ?, sort_date = ?, updated_at = ? WHERE id = ?",
-        (body, sort_date, ts, note_id),
-    )
-    _sync_note_metadata(note_id, body)
-    if before is not None:
+    # Take the write lock before reading the old text, so the conflict
+    # check, version snapshot and update are one transaction across clients.
+    with db:
+        if not db.in_transaction:
+            db.execute("BEGIN IMMEDIATE")
+        before = db.execute("SELECT * FROM notes WHERE id = ? AND deleted_at IS NULL", (note_id,)).fetchone()
+        if before is None or (expected_revision is not None and before["revision"] != expected_revision):
+            return None
+        ts = now_iso()
+        db.execute(
+            "UPDATE notes SET body = ?, sort_date = ?, updated_at = ?, revision = revision + 1 WHERE id = ?",
+            (body, sort_date, ts, note_id),
+        )
+        _sync_note_metadata(note_id, body)
         _log_edit(note_id, before["body"], before["sort_date"], body, sort_date, ts, restored_from)
         _attach_referenced_files(note_id, body)
-    db.commit()
+        saved = db.execute("SELECT * FROM notes WHERE id = ?", (note_id,)).fetchone()
+    # Return the snapshot from this save, even if another client saves
+    # again before its HTTP response is rendered.
+    return saved
 
 
 def get_note(note_id: int, include_deleted: bool = False):
+    if not valid_id(note_id):
+        return None
     db = get_db()
     row = db.execute("SELECT * FROM notes WHERE id = ?", (note_id,)).fetchone()
     if row is None:
@@ -415,7 +433,7 @@ def delete_forever(note_ids=None) -> int:
     if note_ids is None:
         ids = [r[0] for r in db.execute("SELECT id FROM notes WHERE deleted_at IS NOT NULL")]
     else:
-        ids = [int(i) for i in note_ids]
+        ids = [i for i in note_ids if valid_id(i)]
     deleted, attachment_ids = 0, set()
     for chunk in _chunks(ids):
         attachment_ids.update(r[0] for r in db.execute(
@@ -437,7 +455,7 @@ def soft_delete_note(note_id: int) -> None:
     db = get_db()
     ts = now_iso()
     cur = db.execute(
-        "UPDATE notes SET deleted_at = ? WHERE id = ? AND deleted_at IS NULL", (ts, note_id)
+        "UPDATE notes SET deleted_at = ?, revision = revision + 1 WHERE id = ? AND deleted_at IS NULL", (ts, note_id)
     )
     if cur.rowcount:
         db.execute("DELETE FROM note_labels WHERE note_id = ?", (note_id,))
@@ -447,9 +465,11 @@ def soft_delete_note(note_id: int) -> None:
 
 
 def restore_note(note_id: int) -> None:
+    if not valid_id(note_id):
+        return
     db = get_db()
     cur = db.execute(
-        "UPDATE notes SET deleted_at = NULL WHERE id = ? AND deleted_at IS NOT NULL", (note_id,)
+        "UPDATE notes SET deleted_at = NULL, revision = revision + 1 WHERE id = ? AND deleted_at IS NOT NULL", (note_id,)
     )
     if cur.rowcount:
         body = db.execute("SELECT body FROM notes WHERE id = ?", (note_id,)).fetchone()["body"]

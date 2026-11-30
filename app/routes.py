@@ -27,6 +27,7 @@ from . import db
 from . import labels as label_list
 from . import markdown as md
 from . import search
+from .identifiers import parse_id
 
 bp = Blueprint("notes", __name__)
 
@@ -57,6 +58,7 @@ def _note_view_model(row):
         "sort_date": row["sort_date"],
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
+        "revision": row["revision"],
         "line_count": md.line_count(row["body"]),
         "html": _render_note(row["body"]),
     }
@@ -103,7 +105,8 @@ def _titled(texts):
     """A function showing plain text with its [[refs]] as their notes'
     titles (md.refs_as_titles), the titles looked up once for every ref in
     `texts` -- just those, never every note."""
-    titles = db.note_titles({int(i) for t in texts for i in md.NOTE_REF_RE.findall(t)})
+    titles = db.note_titles({number for t in texts for i in md.NOTE_REF_RE.findall(t)
+                            if (number := parse_id(i)) is not None})
     return lambda text: md.refs_as_titles(text, titles)
 
 
@@ -121,9 +124,10 @@ def _backlink_items(note_id):
     and math in a passage is drawn."""
     rows = [(b, md.first_line_text(b["body"]), md.ref_contexts(b["body"], note_id))
             for b in db.get_backlinks(note_id)]
-    titles = db.note_titles({int(i) for _, text, mentions in rows
+    titles = db.note_titles({number for _, text, mentions in rows
                              for t in [text] + [m["before"] + m["after"] for m in mentions]
-                             for i in md.NOTE_REF_RE.findall(t)})
+                             for i in md.NOTE_REF_RE.findall(t)
+                             if (number := parse_id(i)) is not None})
 
     def passage(t):   # math drawn too
         return md.passage_html(t, titles)
@@ -460,7 +464,7 @@ def _feed_focus_url(note_id: int) -> str:
     return url_for("notes.feed", page=(page if page > 1 else None), focus=note_id)
 
 
-def _render_note_page(row, mode, *, body=None, sort_date=None, status=200):
+def _render_note_page(row, mode, *, body=None, sort_date=None, revision=None, status=200):
     """The note page (note.html) in View or Edit mode. `row` is None for a
     note that doesn't exist yet. body/sort_date override the editor's
     contents (used to re-show what was typed after a rejected save)."""
@@ -480,6 +484,7 @@ def _render_note_page(row, mode, *, body=None, sort_date=None, status=200):
             started_new=False,
             body=row["body"] if body is None else body,
             sort_date=row["sort_date"] if sort_date is None else sort_date,
+            revision=row["revision"] if revision is None else revision,
             attachments=db.list_note_attachments(note_id),
             backlinks=_backlink_items(note_id),
             has_connections=db.note_has_connections(note_id),
@@ -487,17 +492,18 @@ def _render_note_page(row, mode, *, body=None, sort_date=None, status=200):
     return render_template("note.html", **ctx), status
 
 
-def _saved_response(note_id: int, created: bool = False):
+def _saved_response(note_id: int, created: bool = False, *, saved_row=None):
     """JSON for an in-place save: what the page needs to update itself
     (fresh View pane, sidebar details, graph button state), plus -- for the
     save that created the note -- the pieces that only exist once a note
     has an id (attachment editor, graph/delete buttons, its URLs)."""
-    row = db.get_note(note_id)
+    row = saved_row if saved_row is not None else db.get_note(note_id)
     note = _note_view_model(row)
     has_connections = db.note_has_connections(note_id)
     payload = {
         "ok": True,
         "note_id": note_id,
+        "revision": row["revision"],
         "saved_at": activity.clock_time(datetime.now()),
         "sort_date": note["sort_date"],
         "line_count": note["line_count"],
@@ -600,14 +606,24 @@ def update_note(note_id):
         abort(404)
     body = request.form.get("body", "")
     sort_date = request.form.get("sort_date", "").strip()
+    revision = request.form.get("revision", "")
     if not _valid_date(sort_date):
         if _wants_json():
             return jsonify(ok=False, message=_BAD_DATE), 400
         flash(_BAD_DATE)
-        return _render_note_page(row, "edit", body=body, sort_date=sort_date, status=400)
-    db.update_note(note_id, body, sort_date)
+        return _render_note_page(row, "edit", body=body, sort_date=sort_date, revision=revision, status=400)
+    expected = int(revision) if re.fullmatch(r"[0-9]{1,19}", revision) else -1
+    saved = db.update_note(note_id, body, sort_date, expected_revision=expected)
+    if saved is None:
+        message = ("This note changed in another tab, or this page needs reloading. "
+                   "Your text has not overwritten the saved note. Copy your changes, "
+                   "reload the page, and merge them with the saved note.")
+        if _wants_json():
+            return jsonify(ok=False, conflict=True, message=message), 409
+        flash(message)
+        return _render_note_page(row, "edit", body=body, sort_date=sort_date, revision=revision, status=409)
     if _wants_json():
-        return _saved_response(note_id)
+        return _saved_response(note_id, saved_row=saved)
     return redirect(url_for("notes.view_note", note_id=note_id))
 
 

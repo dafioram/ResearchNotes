@@ -56,7 +56,7 @@ def test_links_to_notes_open_in_view_mode(client, app):
 def test_inplace_save_returns_fresh_view(client, app):
     note_id = _create(app, "# Old title")
     resp = client.post(f"/notes/{note_id}/edit",
-                       data={"body": "# New title\nsecond line", "sort_date": "2026-02-02"}, headers=FETCH)
+                       data={"body": "# New title\nsecond line", "sort_date": "2026-02-02", "revision": "0"}, headers=FETCH)
     assert resp.status_code == 200
     data = resp.get_json()
     assert data["ok"] is True
@@ -87,7 +87,7 @@ def test_first_save_of_new_note_creates_it_and_sends_page_pieces(client, app):
     assert 'id="graph-btn"' in data["common_html"] and 'id="delete-form"' in data["common_html"]
     assert data["feed_url"] == f"/?focus={note_id}"
     # and saving again updates the same note instead of creating another
-    client.post(data["update_url"], data={"body": "# Fresh\nmore", "sort_date": "2026-03-03"}, headers=FETCH)
+    client.post(data["update_url"], data={"body": "# Fresh\nmore", "sort_date": "2026-03-03", "revision": data["revision"]}, headers=FETCH)
     with app.app_context():
         assert dbmod.get_db().execute("SELECT COUNT(*) FROM notes").fetchone()[0] == 1
         assert dbmod.get_note(note_id)["body"] == "# Fresh\nmore"
@@ -163,8 +163,11 @@ def test_links_from_trashed_notes_dont_count_as_connections(client, app):
 def test_save_reports_connection_changes(client, app):
     a = _create(app, "# A")
     b = _create(app, "# B")
-    post = lambda body: client.post(f"/notes/{b}/edit", data={"body": body, "sort_date": "2026-01-01"},
-                                    headers=FETCH).get_json()
+    def post(body):
+        with app.app_context():
+            revision = dbmod.get_note(b)["revision"]
+        return client.post(f"/notes/{b}/edit", data={"body": body, "sort_date": "2026-01-01", "revision": revision},
+                           headers=FETCH).get_json()
     assert post(f"# B\n[[{a}]]")["has_connections"] is True
     assert post("# B\nno links")["has_connections"] is False
 
